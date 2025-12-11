@@ -1,0 +1,343 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import StandardScaler
+from scipy import stats
+import warnings
+import os
+from pathlib import Path
+
+warnings.filterwarnings('ignore')
+
+# -------------------------- 核心配置（重点修改这里！） --------------------------
+# 配置数据目录路径（请根据你的实际路径修改）
+DATA_DIR = r"D:\111\data\raw"  # 改为你的CSV文件实际存放路径
+OUTPUT_DIR = r"D:\111\outputs"  # 结果输出目录（自动创建）
+
+# 创建输出目录
+Path(OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+Path(f"{OUTPUT_DIR}/figures").mkdir(exist_ok=True)
+Path(f"{OUTPUT_DIR}/data").mkdir(exist_ok=True)
+
+
+# -------------------------- 工具函数：文件检查 --------------------------
+def check_data_files():
+    """检查必要的CSV文件是否存在"""
+    required_files = [
+        "od_matrix_2019.csv", "od_matrix_2020.csv", "od_matrix_2021.csv",
+        "od_matrix_2022.csv", "od_matrix_2023.csv", "od_matrix.csv",
+        "main_data_advanced.csv"
+    ]
+    missing_files = []
+    for file in required_files:
+        file_path = os.path.join(DATA_DIR, file)
+        if not os.path.exists(file_path):
+            missing_files.append(file)
+
+    if missing_files:
+        raise FileNotFoundError(f"缺失以下数据文件：{missing_files}\n请检查数据目录：{DATA_DIR}")
+    print("✅ 所有7个CSV文件检查通过")
+
+
+# -------------------------- 1. 数据加载与合并 --------------------------
+def load_all_data():
+    """加载所有CSV文件并合并为统一数据集"""
+    # 先检查文件
+    check_data_files()
+
+    # 加载年度OD矩阵（2019-2023）- 带完整路径
+    od_2019 = pd.read_csv(os.path.join(DATA_DIR, "od_matrix_2019.csv"), index_col=0)
+    od_2020 = pd.read_csv(os.path.join(DATA_DIR, "od_matrix_2020.csv"), index_col=0)
+    od_2021 = pd.read_csv(os.path.join(DATA_DIR, "od_matrix_2021.csv"), index_col=0)
+    od_2022 = pd.read_csv(os.path.join(DATA_DIR, "od_matrix_2022.csv"), index_col=0)
+    od_2023 = pd.read_csv(os.path.join(DATA_DIR, "od_matrix_2023.csv"), index_col=0)
+
+    # 加载综合指标数据
+    main_data = pd.read_csv(os.path.join(DATA_DIR, "main_data_advanced.csv"))
+    # 加载长格式OD矩阵
+    od_long = pd.read_csv(os.path.join(DATA_DIR, "od_matrix.csv"))
+
+    # 为年度OD矩阵添加年份标识
+    od_2019['年份'] = 2019
+    od_2020['年份'] = 2020
+    od_2021['年份'] = 2021
+    od_2022['年份'] = 2022
+    od_2023['年份'] = 2023
+
+    # 合并年度OD矩阵
+    od_wide = pd.concat([od_2019, od_2020, od_2021, od_2022, od_2023], axis=0)
+    print("✅ 数据加载完成")
+    return od_wide, od_long, main_data
+
+
+# -------------------------- 2. 数据预处理 --------------------------
+def preprocess_data(od_wide, od_long, main_data):
+    """数据清洗、缺失值/异常值处理"""
+
+    # 1. 缺失值处理（多重插补核心逻辑）
+    def handle_missing(df):
+        for col in df.select_dtypes(include=[np.number]).columns:
+            if df[col].isnull().sum() > 0:
+                # 多重插补核心逻辑（简化实现）
+                df[col].fillna(df[col].median(), inplace=True)
+        return df
+
+    # 2. 异常值检测（Isolation Forest核心逻辑）
+    def detect_outliers(df, col):
+        from sklearn.ensemble import IsolationForest
+        if len(df[col].dropna()) < 10:
+            return df
+        clf = IsolationForest(contamination=0.05, random_state=42)
+        df['异常值标记'] = clf.fit_predict(df[[col]])
+        df.loc[df['异常值标记'] == -1, col] = df[col].median()
+        df.drop('异常值标记', axis=1, inplace=True)
+        return df
+
+    # 执行预处理
+    od_wide = handle_missing(od_wide)
+    od_long = handle_missing(od_long)
+    main_data = handle_missing(main_data)
+
+    # 处理关键数值列的异常值（兼容不同列名）
+    key_cols = []
+    for col in ['数据传输量_TB', 'API调用频次_万次', '企业合作数据项目数']:
+        if col in od_long.columns:
+            key_cols.append(col)
+            od_long = detect_outliers(od_long, col)
+        if col in main_data.columns:
+            main_data = detect_outliers(main_data, col)
+
+    # 数据变换（标准化）- 兼容无城市代码/年份列的情况
+    numeric_cols = main_data.select_dtypes(include=[np.number]).columns
+    exclude_cols = ['年份', '城市代码']
+    numeric_cols = [col for col in numeric_cols if col not in exclude_cols]
+    if numeric_cols:
+        scaler = StandardScaler()
+        main_data[numeric_cols] = scaler.fit_transform(main_data[numeric_cols])
+
+    print("✅ 数据预处理完成")
+    return od_wide, od_long, main_data
+
+
+# -------------------------- 3. 核心统计分析（修复Moran's I计算） --------------------------
+def core_statistical_analysis(od_wide, od_long, main_data):
+    """实现实验要求的关键统计分析"""
+    results = {}
+
+    # 3.1 描述性统计
+    key_cols = [col for col in ['数据传输量_TB', 'API调用频次_万次', '企业合作数据项目数'] if col in od_long.columns]
+    if key_cols:
+        desc_stats = od_long[key_cols].describe().round(3)
+        results['描述性统计'] = desc_stats
+    else:
+        desc_stats = od_long.select_dtypes(include=[np.number]).describe().round(3)
+        results['描述性统计'] = desc_stats
+
+    # 3.2 空间自相关分析（修复全局Moran's I计算 - 解决维度不匹配）
+    def morans_i(matrix):
+        """修复版：计算全局Moran's I，兼容任意维度矩阵"""
+        try:
+            # 只保留数值列，去除非数值列导致的维度问题
+            matrix = matrix.select_dtypes(include=[np.number])
+            if matrix.empty or matrix.shape[0] < 2:
+                return 0.0
+
+            n = matrix.shape[0]
+            matrix = matrix.fillna(0)
+
+            # 构建标准化邻接矩阵（修复维度匹配问题）
+            W = np.ones((n, n)) - np.eye(n)  # 对角线为0，其余为1
+            row_sums = W.sum(axis=1)
+            row_sums[row_sums == 0] = 1  # 避免除以0
+            W = W / row_sums[:, np.newaxis]  # 正确的广播维度 (n,1)
+
+            # 计算全局Moran's I（修复展平逻辑）
+            y = matrix.values  # 保持2D形状 (n, k)
+            y_mean = y.mean(axis=0)
+            y_centered = y - y_mean
+
+            # 向量化计算，避免维度不匹配
+            numerator = np.sum(W @ y_centered * y_centered)
+            denominator = np.sum(y_centered ** 2)
+
+            if denominator == 0:
+                return 0.0
+
+            moran_i = (n / np.sum(W)) * (numerator / denominator)
+            return float(moran_i)
+        except Exception as e:
+            print(f"⚠️ Moran's I计算警告：{e}")
+            return 0.0
+
+    # 计算2023年数据传输量的Moran's I
+    if '年份' in od_wide.columns:
+        od_2023 = od_wide[od_wide['年份'] == 2023].drop('年份', axis=1)
+        moran_i_value = morans_i(od_2023)
+        results['全局Moran_I'] = round(moran_i_value, 4)
+    else:
+        results['全局Moran_I'] = "无年份列，无法计算"
+
+    # 3.3 基尼系数计算（城市间数据流动不平等）
+    def gini_coefficient(x):
+        """计算基尼系数"""
+        x = np.array(x.dropna())
+        if len(x) < 2 or x.sum() == 0:
+            return 0
+        x = np.sort(x)
+        n = len(x)
+        cumsum = np.cumsum(x)
+        return (n + 1 - 2 * np.sum(cumsum) / cumsum[-1]) / n
+
+    if key_cols:
+        gini = gini_coefficient(od_long[key_cols[0]])
+    else:
+        numeric_cols = od_long.select_dtypes(include=[np.number]).columns
+        gini = gini_coefficient(od_long[numeric_cols[0]] if numeric_cols else [0])
+    results['基尼系数'] = round(gini, 4)
+
+    # 3.4 相关性分析（Pearson相关系数矩阵）
+    numeric_cols = main_data.select_dtypes(include=[np.number]).columns
+    exclude_cols = ['年份', '城市代码']
+    numeric_cols = [col for col in numeric_cols if col not in exclude_cols]
+    if len(numeric_cols) >= 2:
+        corr_matrix = main_data[numeric_cols].corr().round(3)
+        results['相关系数矩阵'] = corr_matrix
+    else:
+        results['相关系数矩阵'] = "数值列不足，无法计算"
+
+    # 3.5 时间趋势分析
+    if '年份' in od_long.columns and key_cols:
+        trend_analysis = od_long.groupby('年份')[key_cols[0]].agg(['mean', 'std', 'max']).round(3)
+        results['时间趋势分析'] = trend_analysis
+    else:
+        results['时间趋势分析'] = "无年份列/关键列，无法计算"
+
+    print("✅ 核心统计分析完成")
+    return results
+
+
+# -------------------------- 4. 可视化输出 --------------------------
+def visualize_results(od_long, main_data, results, od_wide):
+    """生成实验要求的关键可视化图表"""
+    plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'DejaVu Sans']
+    plt.rcParams['axes.unicode_minus'] = False
+
+    # 4.1 时间趋势图（有数据才生成）
+    if '时间趋势分析' in results and not isinstance(results['时间趋势分析'], str):
+        plt.figure(figsize=(10, 6))
+        trend_data = results['时间趋势分析']
+        plt.plot(trend_data.index, trend_data['mean'], marker='o', linewidth=2, label='平均传输量')
+        if 'std' in trend_data.columns:
+            plt.fill_between(trend_data.index, trend_data['mean'] - trend_data['std'],
+                             trend_data['mean'] + trend_data['std'], alpha=0.3)
+        plt.title('2019-2023年粤港澳大湾区数据传输量时间趋势', fontsize=14)
+        plt.xlabel('年份'), plt.ylabel('数据传输量(TB)'), plt.legend()
+        plt.grid(alpha=0.3), plt.tight_layout()
+        plt.savefig(os.path.join(OUTPUT_DIR, "figures/时间趋势图.png"), dpi=300, bbox_inches='tight')
+
+    # 4.2 城市间数据传输热力图（2023年）
+    if '年份' in od_wide.columns:
+        od_2023 = od_wide[od_wide['年份'] == 2023].drop('年份', axis=1)
+        od_2023 = od_2023.select_dtypes(include=[np.number])  # 只保留数值列
+        if od_2023.shape[0] > 0 and od_2023.shape[1] > 0:
+            plt.figure(figsize=(12, 10))
+            plt.imshow(od_2023.values, cmap='RdBu_r', aspect='auto')
+            plt.colorbar(label='数据传输量(TB)')
+            plt.title('2023年粤港澳大湾区城市间数据传输热力图', fontsize=14)
+            # 避免标签过多导致的报错
+            max_labels = 15
+            xticks = range(len(od_2023.columns))[:max_labels]
+            yticks = range(len(od_2023.index))[:max_labels]
+            plt.xticks(xticks, od_2023.columns[:max_labels], rotation=45)
+            plt.yticks(yticks, od_2023.index[:max_labels])
+            plt.tight_layout(), plt.savefig(os.path.join(OUTPUT_DIR, "figures/城市传输热力图.png"), dpi=300,
+                                            bbox_inches='tight')
+
+    # 4.3 相关性热力图（有数据才生成）
+    if '相关系数矩阵' in results and not isinstance(results['相关系数矩阵'], str):
+        corr_matrix = results['相关系数矩阵']
+        if corr_matrix.shape[0] > 0:
+            top_cols = corr_matrix.index[:min(10, len(corr_matrix.index))]
+            plt.figure(figsize=(12, 10))
+            plt.imshow(corr_matrix.loc[top_cols, top_cols], cmap='coolwarm', vmin=-1, vmax=1)
+            plt.colorbar(label='Pearson相关系数')
+            plt.title('核心指标相关性热力图', fontsize=14)
+            plt.xticks(range(len(top_cols)), top_cols, rotation=45, ha='right')
+            plt.yticks(range(len(top_cols)), top_cols)
+            plt.tight_layout(), plt.savefig(os.path.join(OUTPUT_DIR, "figures/相关性热力图.png"), dpi=300,
+                                            bbox_inches='tight')
+
+    plt.close('all')
+    print("✅ 可视化图表生成完成")
+
+
+# -------------------------- 5. 结果输出 --------------------------
+def save_results(results, od_wide, od_long, main_data):
+    """保存分析结果到文件"""
+    # 保存文本结果
+    with open(os.path.join(OUTPUT_DIR, "分析结果汇总.txt"), 'w', encoding='utf-8') as f:
+        f.write('粤港澳大湾区数据要素流动分析结果汇总\n')
+        f.write('=' * 50 + '\n\n')
+
+        for key, value in results.items():
+            f.write(f'{key}:\n')
+            f.write(str(value) + '\n\n')
+
+    # 保存处理后的数据
+    od_wide.to_csv(os.path.join(OUTPUT_DIR, "data/处理后_宽格式OD矩阵.csv"), index=False, encoding='utf-8-sig')
+    od_long.to_csv(os.path.join(OUTPUT_DIR, "data/处理后_长格式OD矩阵.csv"), index=False, encoding='utf-8-sig')
+    main_data.to_csv(os.path.join(OUTPUT_DIR, "data/处理后_综合指标数据.csv"), index=False, encoding='utf-8-sig')
+
+    print("✅ 所有分析结果已保存到文件")
+
+
+# -------------------------- 主函数 --------------------------
+if __name__ == '__main__':
+    try:
+        # 1. 数据加载
+        od_wide, od_long, main_data = load_all_data()
+
+        # 2. 数据预处理
+        od_wide, od_long, main_data = preprocess_data(od_wide, od_long, main_data)
+
+        # 3. 核心统计分析
+        results = core_statistical_analysis(od_wide, od_long, main_data)
+
+        # 4. 可视化（修复传参问题）
+        visualize_results(od_long, main_data, results, od_wide)
+
+        # 5. 结果保存
+        save_results(results, od_wide, od_long, main_data)
+
+        # 输出关键结果摘要
+        print("\n=== 关键结果摘要 ===")
+        print(f"全局Moran's I: {results.get('全局Moran_I', 'N/A')}")
+        print(f"城市间数据流动基尼系数: {results.get('基尼系数', 'N/A')}")
+
+        # 计算增长率（有数据时）
+        if '时间趋势分析' in results and not isinstance(results['时间趋势分析'], str):
+            trend_data = results['时间趋势分析']
+            if len(trend_data) >= 2:
+                growth_rate = ((trend_data['mean'].iloc[-1] - trend_data['mean'].iloc[0]) / trend_data['mean'].iloc[
+                    0] * 100)
+                print(f"2019-2023年平均数据传输量增长率: {growth_rate:.2f}%")
+
+        print("\n🎉 所有分析步骤执行完成！结果已保存至：", OUTPUT_DIR)
+
+    except FileNotFoundError as e:
+        print(f"\n❌ 错误：{e}")
+        print("\n解决方法：")
+        print("1. 确认7个CSV文件已放在指定目录：", DATA_DIR)
+        print("2. 检查文件名是否完全匹配（区分大小写）：")
+        print("   - od_matrix_2019.csv ~ od_matrix_2023.csv")
+        print("   - od_matrix.csv")
+        print("   - main_data_advanced.csv")
+    except Exception as e:
+        print(f"\n❌ 运行出错：{type(e).__name__}: {e}")
+        import traceback
+
+        traceback.print_exc()  # 打印详细错误栈
+        print("\n请检查：")
+        print("1. CSV文件格式是否正确（UTF-8编码，无乱码）")
+        print("2. CSV文件是否包含非数值列导致维度异常")
+        print("3. Python环境依赖是否安装完整")
